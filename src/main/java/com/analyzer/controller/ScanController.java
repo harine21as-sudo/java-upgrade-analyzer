@@ -11,8 +11,11 @@ import com.github.javaparser.ast.CompilationUnit;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.IOException;
-import java.io.InputStream;
+import com.github.javaparser.symbolsolver.JavaSymbolSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.ReflectionTypeSolver;
+import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
+
 import java.nio.file.*;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -34,42 +37,90 @@ public class ScanController {
     @PostMapping("/scan-project")
     public List<FileFindings> scanProject(@RequestParam("file") MultipartFile zipFile) throws Exception {
 
-        List<FileFindings> allFileResults = new ArrayList<>();
+        Path tempDir = Files.createTempDirectory("scan-upload-");
 
-        // Read the uploaded zip directly from memory, no need to save it to disk first
         try (ZipInputStream zis = new ZipInputStream(zipFile.getInputStream())) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
+                Path resolvedPath = tempDir.resolve(entry.getName()).normalize();
+                if (!resolvedPath.startsWith(tempDir)) continue;
 
-                // Only process actual .java files, skip folders and other file types
-                if (!entry.isDirectory() && entry.getName().endsWith(".java")) {
-
-                    String sourceCode = new String(zis.readAllBytes());
-
-                    try {
-                        CompilationUnit cu = StaticJavaParser.parse(sourceCode);
-                        List<Finding> findings = ruleEngine.analyze(cu);
-
-                        if (!findings.isEmpty()) {
-                            allFileResults.add(new FileFindings(entry.getName(), findings));
-                        }
-                    } catch (Exception parseError) {
-                        // If one file fails to parse (e.g. syntax JavaParser can't handle),
-                        // don't crash the whole scan - just note it and continue with the rest
-                        allFileResults.add(new FileFindings(entry.getName(),
-                                List.of(new Finding("PARSE_ERROR", "LOW",
-                                        "Could not parse this file: " + parseError.getMessage(),
-                                        -1, ""))));
-                    }
+                if (entry.isDirectory()) {
+                    Files.createDirectories(resolvedPath);
+                } else {
+                    Files.createDirectories(resolvedPath.getParent());
+                    Files.copy(zis, resolvedPath, StandardCopyOption.REPLACE_EXISTING);
                 }
                 zis.closeEntry();
             }
         }
 
-        // Save the whole project scan as one entry in scan history
-        int totalIssues = allFileResults.stream().mapToInt(FileFindings::getIssueCount).sum();
+        // ✅ EXACT instruction implementation
+        CombinedTypeSolver typeSolver = new CombinedTypeSolver();
+        typeSolver.add(new ReflectionTypeSolver());
+
+        // Auto-detect every "java" source root inside the uploaded project
+        // (handles any folder depth, e.g. symbol-test/src/main/java/...)
+        try (var rootPaths = Files.walk(tempDir)) {
+            rootPaths.filter(Files::isDirectory)
+                    .filter(p -> p.getFileName() != null && p.getFileName().toString().equals("java"))
+                    .forEach(javaRoot -> typeSolver.add(new JavaParserTypeSolver(javaRoot)));
+        }
+
+        // Fallback: also add tempDir itself in case there's no standard src/main/java layout
+        typeSolver.add(new JavaParserTypeSolver(tempDir));
+
+        StaticJavaParser.getConfiguration().setSymbolResolver(new JavaSymbolSolver(typeSolver));
+
+        List<FileFindings> allFileResults = new ArrayList<>();
+
+        try (var paths = Files.walk(tempDir)) {
+            List<Path> javaFiles = paths
+                    .filter(p -> p.toString().endsWith(".java"))
+                    .toList();
+
+            for (Path javaFile : javaFiles) {
+                try {
+                    CompilationUnit cu = StaticJavaParser.parse(javaFile);
+                    List<Finding> findings = ruleEngine.analyze(cu);
+
+                    if (!findings.isEmpty()) {
+                        String relativePath = tempDir.relativize(javaFile).toString();
+                        allFileResults.add(new FileFindings(relativePath, findings));
+                    }
+                } catch (Exception parseError) {
+                    String relativePath = tempDir.relativize(javaFile).toString();
+                    allFileResults.add(new FileFindings(
+                            relativePath,
+                            List.of(new Finding(
+                                    "PARSE_ERROR",
+                                    "LOW",
+                                    "Could not parse this file: " + parseError.getMessage(),
+                                    -1,
+                                    ""
+                            ))
+                    ));
+                }
+            }
+        }
+
+        Files.walk(tempDir)
+                .sorted((a, b) -> b.compareTo(a))
+                .forEach(p -> p.toFile().delete());
+
+        int totalIssues = allFileResults.stream()
+                .mapToInt(FileFindings::getIssueCount)
+                .sum();
+
         String resultsJson = objectMapper.writeValueAsString(allFileResults);
-        ScanResult result = new ScanResult(LocalDateTime.now(), "Java 11", totalIssues, resultsJson);
+
+        ScanResult result = new ScanResult(
+                LocalDateTime.now(),
+                "Java 11",
+                totalIssues,
+                resultsJson
+        );
+
         repository.save(result);
 
         return allFileResults;

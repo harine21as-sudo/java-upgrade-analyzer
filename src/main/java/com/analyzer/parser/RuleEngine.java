@@ -21,7 +21,10 @@ public class RuleEngine {
                 new BoxedConstructorRule(),
                 new SecurityManagerMethodRule(),
                 new AppleApiImportRule(),
-                new NashornImportRule()
+                new NashornImportRule(),
+                new NashornEngineLookupRule(),
+                new FinalizeMethodRule(),
+                new JtaImportRule()
         );
     }
 
